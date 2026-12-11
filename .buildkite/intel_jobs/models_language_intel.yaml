@@ -39,6 +39,7 @@ steps:
   - vllm/v1/core/
   - vllm/v1/worker/
   - vllm/v1/attention/backends/mamba_attn.py
+  - vllm/model_executor/layers/fused_moe/routed_experts.py
   - vllm/model_executor/layers/mamba/
   - vllm/models/kimi_k3/
   - vllm/transformers_utils/configs/kimi_linear.py

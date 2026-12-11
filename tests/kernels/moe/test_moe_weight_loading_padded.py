@@ -17,7 +17,10 @@ import torch
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
     UnquantizedMoeBackend,
 )
-from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+from vllm.model_executor.layers.fused_moe.routed_experts import (
+    RoutedExperts,
+    make_expert_mapping_lookup,
+)
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
@@ -804,6 +807,56 @@ class TestLoadWeightsExpertMapping:
         mapping = self._mapping() + [("missing", weight_name, 1, "w3")]
         with pytest.raises(AttributeError, match="has no parameter"):
             self._load(mapping, [("1.gate_proj.weight", torch.ones(2, 3))])
+
+
+@pytest.mark.parametrize(
+    "projections,suffix",
+    [
+        (("gate_proj", "down_proj", "up_proj"), "weight_scale_2"),
+        (("w1", "w2", "w3"), "weight_packed"),
+    ],
+)
+def test_model_expert_lookup_keeps_ordered_physical_destinations(projections, suffix):
+    mapping = RoutedExperts.build_expert_params_mapping(
+        *projections, num_experts=16, num_redundant_experts=2
+    )
+    lookup = make_expert_mapping_lookup(mapping)
+    for key, physical_ids in [(1, [1, 17]), (10, [10])]:
+        name = f"model.layers.78.mtp_block.mlp.experts.{key}.{projections[1]}.{suffix}"
+        candidates = lookup(name)
+        assert len(candidates) == 3 * len(physical_ids)
+        matches = [entry for entry in candidates if entry[1] in name]
+        assert matches == [entry for entry in mapping if entry[1] in name]
+        assert [entry[2] for entry in matches] == physical_ids
+
+
+def test_model_expert_lookup_preserves_overlapping_scale_match_order():
+    mapping = [
+        ("weight", "experts.10.w1.weight", 10, "w1"),
+        ("weight", "experts.1.w1.weight", 1, "w1"),
+        ("scale", "experts.10.w1.weight_scale", 10, "w1"),
+    ]
+    name = "layers.3.block_sparse_moe.experts.10.w1.weight_scale"
+    assert make_expert_mapping_lookup(mapping)(name) == [mapping[0], mapping[2]]
+
+
+def test_model_expert_lookup_falls_back_to_the_original_scan():
+    mapping = RoutedExperts.build_expert_params_mapping(
+        "w1", "w2", "w3", num_experts=16, include_fused=True
+    )
+    lookup = make_expert_mapping_lookup(mapping)
+    for name in (
+        "experts.w13.weight",
+        "experts.1.child.experts.10.w2.weight",
+        "shared_experts.1.w2.weight",
+        "experts.01.w2.weight",
+        "experts.1",
+    ):
+        assert lookup(name) == mapping
+
+    # A nonstandard substring can also match an otherwise indexable tensor.
+    mapping = [("special", "w2.weight", 0, "w2"), *mapping]
+    assert make_expert_mapping_lookup(mapping)("experts.10.w2.weight") == mapping
 
 
 class TestPerTensorScaleCoercion:

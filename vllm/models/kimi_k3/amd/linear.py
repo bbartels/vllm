@@ -21,6 +21,7 @@ from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     fused_moe_make_expert_params_mapping,
+    make_expert_mapping_lookup,
 )
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.fusion.quant_activation import (
@@ -1242,6 +1243,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             )
         else:
             expert_params_mapping = []
+        expert_mapping_for = make_expert_mapping_lookup(expert_params_mapping)
         params_dict = dict(self.named_parameters())
         # Under the MXFP4 quant interface the routed experts register unpacked
         # params (``w13_weight``), while the compressed-tensors checkpoint names
@@ -1298,7 +1300,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                     expert_weight_name,
                     expert_id,
                     expert_shard_id,
-                ) in expert_params_mapping:
+                ) in expert_mapping_for(name):
                     if expert_weight_name not in name:
                         continue
                     name = name.replace(expert_weight_name, expert_param_name)

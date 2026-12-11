@@ -4,16 +4,20 @@
 import math
 from pathlib import Path
 
+import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 from tests.conftest import VllmRunner
 from tests.utils import create_new_process_for_each_test
 from vllm import SamplingParams, TokensPrompt
+from vllm.config import CacheConfig, ModelConfig, VllmConfig, set_current_vllm_config
+from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 
-def _make_tiny_checkpoint(model_dir: Path) -> None:
+def _make_tiny_checkpoint(model_dir: Path, num_experts: int = 4) -> None:
     config = KimiLinearConfig(
         architectures=["KimiLinearForCausalLM"],
         vocab_size=256,
@@ -21,7 +25,7 @@ def _make_tiny_checkpoint(model_dir: Path) -> None:
         intermediate_size=512,
         num_hidden_layers=2,
         num_attention_heads=8,
-        num_experts=4,
+        num_experts=num_experts,
         num_experts_per_token=2,
         num_shared_experts=1,
         moe_intermediate_size=256,
@@ -63,13 +67,16 @@ def _make_tiny_checkpoint(model_dir: Path) -> None:
         "model.layers.1.self_attn.kv_a_proj_with_mqa.weight": (576, 256),
         "model.layers.1.self_attn.kv_b_proj.weight": (2048, 512),
         "model.layers.1.self_attn.o_proj.weight": (256, 1024),
-        "model.layers.1.block_sparse_moe.gate.weight": (4, 256),
+        "model.layers.1.block_sparse_moe.gate.weight": (num_experts, 256),
     }
     mlp_prefix = "model.layers.1.block_sparse_moe"
     weight_shapes.update(
         {
             f"{mlp_prefix}.{expert}.{projection}.weight": (256, 256)
-            for expert in ["shared_experts", *(f"experts.{i}" for i in range(4))]
+            for expert in [
+                "shared_experts",
+                *(f"experts.{i}" for i in range(num_experts)),
+            ]
             for projection in (
                 ("gate_proj", "up_proj", "down_proj")
                 if expert == "shared_experts"
@@ -102,10 +109,49 @@ def _make_tiny_checkpoint(model_dir: Path) -> None:
         {
             "model.layers.0.self_attn.A_log": torch.zeros(4),
             "model.layers.0.self_attn.dt_bias": torch.zeros(512),
-            f"{mlp_prefix}.gate.e_score_correction_bias": torch.zeros(4),
+            f"{mlp_prefix}.gate.e_score_correction_bias": torch.zeros(num_experts),
         }
     )
     save_file(weights, model_dir / "model.safetensors", metadata={"format": "pt"})
+
+
+@pytest.mark.hybrid_model
+def test_packed_names_load_the_right_expert_and_gate_up_half(tmp_path, dist_init):
+    if current_platform.is_cpu():
+        # The portable XPU model can exercise the loader without a CUDA stream.
+        from vllm.models.kimi_k3.xpu.linear import KimiLinearForCausalLM
+    else:
+        from vllm.models.kimi_k3 import KimiLinearForCausalLM
+
+    _make_tiny_checkpoint(tmp_path, num_experts=16)
+    checkpoint = load_file(tmp_path / "model.safetensors")
+    prefix = "model.layers.1.block_sparse_moe.experts"
+    names = [
+        f"{prefix}.{projection}.weight" for projection in ("10.w3", "1.w2", "10.w1")
+    ]
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+        ),
+        cache_config=CacheConfig(enable_prefix_caching=False),
+    )
+    with (
+        set_current_vllm_config(vllm_config),
+        set_default_torch_dtype(vllm_config.model_config.dtype),
+        torch.device(current_platform.device_type),
+    ):
+        model = KimiLinearForCausalLM(vllm_config=vllm_config)
+        loaded = model.load_weights(
+            (f"{name}_packed", checkpoint[name]) for name in names
+        )
+
+    assert loaded == {
+        f"{prefix}.routed_experts.{p}" for p in ("w13_weight", "w2_weight")
+    }
+    experts = model.model.layers[1].block_sparse_moe.experts.routed_experts
+    up, down, gate = (checkpoint[name] for name in names)
+    assert torch.equal(experts.w13_weight[10].cpu(), torch.cat((gate, up)))
+    assert torch.equal(experts.w2_weight[1].cpu(), down)
 
 
 @create_new_process_for_each_test("spawn")

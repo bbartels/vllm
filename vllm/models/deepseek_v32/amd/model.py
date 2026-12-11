@@ -16,6 +16,7 @@ from vllm.distributed import (
 )
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
+    make_expert_mapping_lookup,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -274,6 +275,7 @@ class DeepseekV32Model(torch.nn.Module):
             + (self.config.n_shared_experts if self.fused_shared_expert_layers else 0),
             num_redundant_experts=self.num_redundant_experts,
         )
+        expert_mapping_for = make_expert_mapping_lookup(expert_params_mapping)
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
@@ -350,7 +352,7 @@ class DeepseekV32Model(torch.nn.Module):
                             f"mlp.experts.{self.config.n_routed_experts + j}",
                         )
 
-                    for mapping in expert_params_mapping:
+                    for mapping in expert_mapping_for(chunk_name):
                         param_name, weight_name, expert_id, shard_id = mapping  # type: ignore[assignment]
                         if weight_name not in chunk_name:
                             continue
@@ -378,9 +380,10 @@ class DeepseekV32Model(torch.nn.Module):
                             continue
                         if name.endswith(".bias") and name not in params_dict:
                             continue
-                        name = maybe_remap_kv_scale_name(name, params_dict)  # type: ignore[assignment]
-                        if name is None:
+                        remapped_name = maybe_remap_kv_scale_name(name, params_dict)
+                        if remapped_name is None:
                             continue
+                        name = remapped_name
                         if is_pp_missing_parameter(name, self):
                             continue
                         param = params_dict[name]

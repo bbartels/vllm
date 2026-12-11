@@ -39,6 +39,8 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+ExpertMapping = list[tuple[str, str, int, str]]
+
 
 def _uses_global_input_scale(
     quant_method: FusedMoEMethodBase, weight_name: str
@@ -48,14 +50,12 @@ def _uses_global_input_scale(
     )
 
 
-def _index_expert_mapping(
-    mapping: list[tuple[str, str, int, str]],
-) -> dict[str, list[tuple[str, str, int, str]]]:
+def _index_expert_mapping(mapping: ExpertMapping) -> dict[str, ExpertMapping]:
     """Index by logical checkpoint ID, preserving entry order and EPLB replicas.
 
     An empty index keeps the full scan for unsupported mapping names.
     """
-    mapping_by_expert: dict[str, list[tuple[str, str, int, str]]] = {}
+    mapping_by_expert: dict[str, ExpertMapping] = {}
     for entry in mapping:
         prefix, _, suffix = entry[1].partition(".")
         expert_key, sep, _ = suffix.partition(".")
@@ -68,6 +68,24 @@ def _index_expert_mapping(
         if expert_key.isdecimal():
             mapping_by_expert.setdefault(expert_key, []).append(entry)
     return mapping_by_expert
+
+
+def make_expert_mapping_lookup(
+    mapping: ExpertMapping,
+) -> Callable[[str], ExpertMapping]:
+    """Select ordered candidates for a model loader's normalized checkpoint name."""
+    by_expert = _index_expert_mapping(mapping)
+
+    def candidates(name: str) -> ExpertMapping:
+        prefix, marker, suffix = name.partition("experts.")
+        # The loaders match substrings. Narrow only for one complete experts.<id>.
+        if marker and (not prefix or prefix.endswith(".")) and "experts." not in suffix:
+            expert_key, dot, _ = suffix.partition(".")
+            if dot:
+                return by_expert.get(expert_key, mapping)
+        return mapping
+
+    return candidates
 
 
 class FusedMoeWeightScaleSupported(Enum):

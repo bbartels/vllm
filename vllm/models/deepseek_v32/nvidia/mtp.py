@@ -16,6 +16,7 @@ from vllm.model_executor.layers.fused_embed_norm import (
 )
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
+    make_expert_mapping_lookup,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -378,6 +379,7 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
             ckpt_up_proj_name="up_proj",
             num_experts=self.config.n_routed_experts,
         )
+        expert_mapping_for = make_expert_mapping_lookup(expert_params_mapping)
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
@@ -425,7 +427,7 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
                     weight_to_load = loaded_weight
 
                     is_expert_weight = False
-                    for mapping in expert_params_mapping:
+                    for mapping in expert_mapping_for(chunk_name):
                         param_name, weight_name, expert_id, shard_id = mapping  # type: ignore[assignment]
                         if weight_name not in chunk_name:
                             continue
@@ -451,9 +453,10 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
                             continue
                         if name.endswith(".bias") and name not in params_dict:
                             continue
-                        name = maybe_remap_kv_scale_name(name, params_dict)  # type: ignore[assignment]
-                        if name is None:
+                        remapped_name = maybe_remap_kv_scale_name(name, params_dict)
+                        if remapped_name is None:
                             continue
+                        name = remapped_name
                         if (
                             spec_layer != self.model.mtp_start_layer_idx
                             and ".layers" not in name
