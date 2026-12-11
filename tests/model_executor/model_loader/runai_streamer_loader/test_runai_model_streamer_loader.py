@@ -469,6 +469,7 @@ LENDING_SCENARIOS = {
     "per host": (["a", "b"], None, [[0, 1], [0, 1]], False),
     "first cannot lend": (["a", "a"], None, [None, [0, 1]], False),
     "second cannot lend": (["a", "a"], None, [[0, 1], None], False),
+    "second has old RunAI": (["a", "a"], None, [[0, 1], [0, 1]], False),
 }
 
 
@@ -503,6 +504,11 @@ def _check_lending_agreement(rank, rendezvous, folder, scenario):
             )
             monkeypatch.setattr(rsl, "in_single_pp_stage", lambda: False)
             monkeypatch.setattr(rsl, "tp_collective_ranks", lambda: offers[rank])
+            monkeypatch.setattr(
+                rsl,
+                "runai_supports_distribution_group",
+                lambda: scenario != "second has old RunAI" or rank == 0,
+            )
             monkeypatch.setattr(rsl.LoadCollectives, "for_tp_group", lambda: lent)
 
             def stream(paths, use_tqdm_on_load, is_distributed, distribution_group):

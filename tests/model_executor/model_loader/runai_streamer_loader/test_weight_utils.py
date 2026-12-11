@@ -3,6 +3,7 @@
 
 import glob
 import tempfile
+from functools import wraps
 
 import huggingface_hub.constants
 import pytest
@@ -102,38 +103,42 @@ def test_runai_safetensors_weights_iterator_streamer_versions(
 
 
 class _FakeLendingStreamer(_FakeOwnedStreamer):
-    """A runai that accepts a caller's group for distributed streaming."""
+    """A RunAI streamer bound to one group for its lifetime."""
 
-    def stream_files(
-        self, paths, device, is_distributed, owned=True, distribution_group=None
-    ):
-        super().stream_files(paths, device, is_distributed, owned)
-        self.stream_kwargs["distribution_group"] = distribution_group
+    def __init__(self, *, distribution_group=None):
+        super().__init__()
+        self.distribution_group = distribution_group
 
 
 @pytest.mark.parametrize(
     ("streamer_cls", "lent", "expected_kwargs"),
     [
-        (_FakeLendingStreamer, "group", {"owned": True, "distribution_group": "group"}),
-        (_FakeLendingStreamer, None, {"owned": True, "distribution_group": None}),
+        (_FakeLendingStreamer, "group", {"distribution_group": "group"}),
+        (_FakeLendingStreamer, None, {}),
         # Without the parameter, runai creates its own group as before.
-        (_FakeOwnedStreamer, "group", {"owned": True}),
+        (_FakeOwnedStreamer, "group", {}),
         (_FakeLegacyStreamer, "group", {}),
     ],
 )
 def test_runai_safetensors_weights_iterator_lends_a_group_runai_accepts(
     monkeypatch, streamer_cls, lent, expected_kwargs
 ):
-    streamer = streamer_cls()
-    monkeypatch.setattr(weight_utils, "SafetensorsStreamer", lambda: streamer)
+    constructor_calls = []
 
+    @wraps(streamer_cls)
+    def open_streamer(**kwargs):
+        constructor_calls.append(kwargs)
+        return streamer_cls(**kwargs)
+
+    monkeypatch.setattr(weight_utils, "SafetensorsStreamer", open_streamer)
     tensors = dict(
         runai_safetensors_weights_iterator(
             ["unused"], False, True, distribution_group=lent
         )
     )
 
-    assert streamer.stream_kwargs == expected_kwargs
+    assert constructor_calls == [expected_kwargs]
+    assert torch.equal(tensors["first"], torch.tensor([1.0, 1.0]))
     assert torch.equal(tensors["second"], torch.tensor([3.0, 3.0]))
 
 

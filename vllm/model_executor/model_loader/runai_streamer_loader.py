@@ -28,6 +28,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     download_weights_from_hf,
     filter_safetensors_files_by_weight_name,
     runai_safetensors_weights_iterator,
+    runai_supports_distribution_group,
 )
 from vllm.transformers_utils.repo_utils import resolve_revision
 from vllm.transformers_utils.runai_utils import (
@@ -274,13 +275,16 @@ class RunaiModelStreamerLoader(BaseModelLoader):
             # A rank that cannot filter safely keeps the group on the full list.
             group = get_world_group()
             plans: list[Any] = [None] * group.world_size
+            lendable_ranks = tp_collective_ranks()
+            if lendable_ranks is not None and not runai_supports_distribution_group():
+                lendable_ranks = None
             torch.distributed.all_gather_object(
                 plans,
                 _RankStreamPlan(
                     hf_weights_files,
                     selected_files,
                     socket.gethostname(),
-                    tp_collective_ranks(),
+                    lendable_ranks,
                 ),
                 group=group.cpu_group,
             )

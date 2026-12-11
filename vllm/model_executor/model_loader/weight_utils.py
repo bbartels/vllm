@@ -1279,6 +1279,10 @@ def multi_thread_safetensors_weights_iterator(
                 yield key, state_dict.pop(key)
 
 
+def runai_supports_distribution_group() -> bool:
+    return "distribution_group" in inspect.signature(SafetensorsStreamer).parameters
+
+
 def runai_safetensors_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
@@ -1287,10 +1291,14 @@ def runai_safetensors_weights_iterator(
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files.
 
-    `distribution_group` carries runai's collectives in distributed streaming
-    instead of a group runai creates for the stream (see `load_collectives`).
-    A runai without that parameter creates its own."""
-    with SafetensorsStreamer() as streamer:
+    `distribution_group` lends the group for the lifetime of this streamer.
+    Older RunAI constructors take no group and manage their own."""
+    kwargs = (
+        {"distribution_group": distribution_group}
+        if distribution_group is not None and runai_supports_distribution_group()
+        else {}
+    )
+    with SafetensorsStreamer(**kwargs) as streamer:
         # A tensor-parallel rank receives whole tensors and keeps one slice of
         # each. Without distributed streaming it streams to host memory, so
         # that only the slice is copied to the GPU, not the whole tensor.
@@ -1304,21 +1312,13 @@ def runai_safetensors_weights_iterator(
             else "cpu"
         )
 
-        stream_parameters = inspect.signature(streamer.stream_files).parameters
         # runai-model-streamer<0.17.0 has no `owned` and reuses its buffers
-        owned = "owned" in stream_parameters
-        lent = (
-            {"distribution_group": distribution_group}
-            if distribution_group is not None
-            and "distribution_group" in stream_parameters
-            else {}
-        )
+        owned = "owned" in inspect.signature(streamer.stream_files).parameters
         streamer.stream_files(
             hf_weights_files,
             device=device,
             is_distributed=is_distributed,
             **({"owned": True} if owned else {}),
-            **lent,
         )
         total_tensors = sum(
             len(tensors_meta)
