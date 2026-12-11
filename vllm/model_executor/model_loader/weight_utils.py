@@ -410,6 +410,8 @@ def download_weights_from_hf(
     revision: str | None = None,
     subfolder: str | None = None,
     ignore_patterns: str | list[str] | None = None,
+    *,
+    all_patterns: bool = False,
 ) -> str:
     """Download model weights from Hugging Face Hub.
 
@@ -426,6 +428,8 @@ def download_weights_from_hf(
         ignore_patterns (Optional[Union[str, list[str]]]): The patterns to
             filter out the weight files. Files matched by any of the patterns
             will be ignored.
+        all_patterns: Download the union rather than trying alternative formats
+            in order. Do not replace an explicit selection with the index.
 
     Returns:
         str: The path to the downloaded model weights.
@@ -433,7 +437,7 @@ def download_weights_from_hf(
     """
     assert len(allow_patterns) > 0
     local_only = huggingface_hub.constants.HF_HUB_OFFLINE
-    if not local_only:
+    if not local_only and not all_patterns:
         # Attempt to reduce allow_patterns to a single pattern
         # so we only have to call snapshot_download once.
         try:
@@ -484,7 +488,7 @@ def download_weights_from_hf(
     # downloading the same model weights at the same time.
     with get_lock(model_name_or_path, cache_dir):
         start_time = time.perf_counter()
-        for allow_pattern in allow_patterns:
+        for allow_pattern in [allow_patterns] if all_patterns else allow_patterns:
             hf_folder = hf_api().snapshot_download(
                 model_name_or_path,
                 allow_patterns=allow_pattern,
@@ -517,7 +521,7 @@ def download_safetensors_index_file_from_hf(
     cache_dir: str | None,
     subfolder: str | None = None,
     revision: str | None = None,
-) -> None:
+) -> str | None:
     """Download hf safetensors index file from Hugging Face Hub.
 
     Args:
@@ -535,7 +539,7 @@ def download_safetensors_index_file_from_hf(
     with get_lock(model_name_or_path, cache_dir):
         try:
             # Download the safetensors index file.
-            hf_api().hf_hub_download(
+            return hf_api().hf_hub_download(
                 repo_id=model_name_or_path,
                 filename=index_file,
                 cache_dir=cache_dir,
@@ -549,33 +553,33 @@ def download_safetensors_index_file_from_hf(
             logger.info("No %s found in local cache.", index_file)
         except huggingface_hub.utils.EntryNotFoundError:
             logger.info("No %s found in remote.", index_file)
+    return None
 
 
-def get_safetensors_files_in_index(hf_folder: str, index_file: str) -> list[str] | None:
-    """Return the files the safetensors index lists, or None without an index.
-
-    The files may sit in a subdirectory, like tensors/, and may be missing.
-    Raises ValueError if the index lists a file outside hf_folder.
-    """
+def get_safetensors_weight_map(
+    hf_folder: str, index_file: str
+) -> dict[str, str] | None:
+    """Read the index and check that all shard paths stay inside the source."""
     index_file_name = os.path.join(hf_folder, index_file)
     if not os.path.isfile(index_file_name):
         return None
-    # model.safetensors.index.json is a mapping from keys in the
-    # torch state_dict to safetensors file holding that weight.
     with open(index_file_name) as f:
         weight_map = json.load(f)["weight_map"]
-    files = {os.path.join(hf_folder, name) for name in weight_map.values()}
-    # Compare paths without resolving links: Hub snapshot files link to blobs
-    # outside the snapshot folder.
+    # Hub snapshot files link to blobs outside the folder; do not resolve links.
     folder = os.path.abspath(hf_folder)
-    outside = [
-        f
-        for f in sorted(files)
-        if os.path.commonpath([folder, os.path.abspath(f)]) != folder
-    ]
-    if outside:
-        raise ValueError(f"{index_file} lists files outside {hf_folder}: {outside}")
-    return sorted(files)
+    for name in set(weight_map.values()):
+        path = os.path.abspath(os.path.join(folder, name))
+        if os.path.commonpath([folder, path]) != folder:
+            raise ValueError(f"{index_file} lists file outside {hf_folder}: {name}")
+    return weight_map
+
+
+def get_safetensors_files_in_index(hf_folder: str, index_file: str) -> list[str] | None:
+    """Return the (possibly nested or missing) shard paths listed by the index."""
+    weight_map = get_safetensors_weight_map(hf_folder, index_file)
+    if weight_map is None:
+        return None
+    return sorted({os.path.join(hf_folder, name) for name in weight_map.values()})
 
 
 # For models like Mistral-7B-v0.3, there are both sharded

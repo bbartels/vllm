@@ -415,12 +415,12 @@ class DefaultModelLoader(BaseModelLoader):
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
 
-    def get_all_weights(
-        self,
+    @staticmethod
+    def get_sources(
         model_config: ModelConfig,
         model: nn.Module,
-    ) -> Generator[tuple[str, torch.Tensor], None, None]:
-        primary_weights = DefaultModelLoader.Source(
+    ) -> Iterable[Source]:
+        yield DefaultModelLoader.Source(
             model_config.model,
             model_config.revision,
             prefix="",
@@ -428,13 +428,17 @@ class DefaultModelLoader(BaseModelLoader):
             allow_patterns_overrides=getattr(model, "allow_patterns_overrides", None),
             is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
         )
-        yield from self._get_weights_iterator(primary_weights)
-
-        secondary_weights = cast(
+        yield from cast(
             Iterable[DefaultModelLoader.Source],
             getattr(model, "secondary_weights", ()),
         )
-        for source in secondary_weights:
+
+    def get_all_weights(
+        self,
+        model_config: ModelConfig,
+        model: nn.Module,
+    ) -> Generator[tuple[str, torch.Tensor], None, None]:
+        for source in self.get_sources(model_config, model):
             yield from self._get_weights_iterator(source)
 
     def download_model(self, model_config: ModelConfig) -> None:
