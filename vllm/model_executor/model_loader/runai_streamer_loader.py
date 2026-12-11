@@ -3,9 +3,10 @@
 import json
 import os
 import posixpath
+import socket
 import tempfile
 from collections.abc import Callable, Generator
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 import torch
@@ -17,6 +18,11 @@ from vllm.config.load import LoadConfig
 from vllm.distributed import get_world_group, in_single_pp_stage
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
+from vllm.model_executor.model_loader.load_collectives import (
+    LoadCollectives,
+    every_rank_can_lend,
+    tp_collective_ranks,
+)
 from vllm.model_executor.model_loader.weight_utils import (
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
@@ -118,6 +124,25 @@ def _filter_remote_weights(
             )
             return files
     return kept or files
+
+
+class _RankStreamPlan(NamedTuple):
+    """What one rank contributes when all ranks agree on a distributed stream."""
+
+    files: list[str]
+    selected: list[str]
+    hostname: str
+    lendable_ranks: list[int] | None
+
+
+def _runai_distribution_ranks(hostnames: list[str]) -> list[list[int]]:
+    """For each rank, the global ranks runai groups it with when it creates the group
+    itself: every rank with RUNAI_STREAMER_DIST_GLOBAL=1, otherwise the ranks on its
+    host. `hostnames[r]` is rank r's `socket.gethostname()`, which runai compares."""
+    every_rank = list(range(len(hostnames)))
+    if int(os.environ.get("RUNAI_STREAMER_DIST_GLOBAL", "0")) == 1:
+        return [every_rank for _ in hostnames]
+    return [[r for r in every_rank if hostnames[r] == host] for host in hostnames]
 
 
 class RunaiModelStreamerLoader(BaseModelLoader):
@@ -243,22 +268,39 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                 selected_files = filter_safetensors_files_by_weight_name(
                     hf_weights_files, is_unused_weight
                 )
+        lend_tp_communicator = False
         if is_distributed and torch.distributed.is_initialized():
             # RunAI broadcasts across node-local or WORLD groups, not just TP.
             # A rank that cannot filter safely keeps the group on the full list.
             group = get_world_group()
-            selections: list[Any] = [None] * group.world_size
+            plans: list[Any] = [None] * group.world_size
             torch.distributed.all_gather_object(
-                selections, (hf_weights_files, selected_files), group=group.cpu_group
+                plans,
+                _RankStreamPlan(
+                    hf_weights_files,
+                    selected_files,
+                    socket.gethostname(),
+                    tp_collective_ranks(),
+                ),
+                group=group.cpu_group,
             )
-            if all(files == hf_weights_files for files, _ in selections):
-                needed = {path for _, selected in selections for path in selected}
+            if all(plan.files == hf_weights_files for plan in plans):
+                needed = {path for plan in plans for path in plan.selected}
                 selected_files = [path for path in hf_weights_files if path in needed]
             else:
                 # Do not substitute another node's local checkpoint paths.
                 selected_files = hf_weights_files
+            lend_tp_communicator = every_rank_can_lend(
+                [plan.lendable_ranks for plan in plans],
+                _runai_distribution_ranks([plan.hostname for plan in plans]),
+            )
         return runai_safetensors_weights_iterator(
-            selected_files, self.load_config.use_tqdm_on_load, is_distributed
+            selected_files,
+            self.load_config.use_tqdm_on_load,
+            is_distributed,
+            distribution_group=(
+                LoadCollectives.for_tp_group() if lend_tp_communicator else None
+            ),
         )
 
     def download_model(self, model_config: ModelConfig) -> None:

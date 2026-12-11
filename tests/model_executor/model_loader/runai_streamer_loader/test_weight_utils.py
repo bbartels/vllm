@@ -101,6 +101,42 @@ def test_runai_safetensors_weights_iterator_streamer_versions(
     assert torch.equal(tensors["second"], torch.tensor([3.0, 3.0]))
 
 
+class _FakeLendingStreamer(_FakeOwnedStreamer):
+    """A runai that accepts a caller's group for distributed streaming."""
+
+    def stream_files(
+        self, paths, device, is_distributed, owned=True, distribution_group=None
+    ):
+        super().stream_files(paths, device, is_distributed, owned)
+        self.stream_kwargs["distribution_group"] = distribution_group
+
+
+@pytest.mark.parametrize(
+    ("streamer_cls", "lent", "expected_kwargs"),
+    [
+        (_FakeLendingStreamer, "group", {"owned": True, "distribution_group": "group"}),
+        (_FakeLendingStreamer, None, {"owned": True, "distribution_group": None}),
+        # Without the parameter, runai creates its own group as before.
+        (_FakeOwnedStreamer, "group", {"owned": True}),
+        (_FakeLegacyStreamer, "group", {}),
+    ],
+)
+def test_runai_safetensors_weights_iterator_lends_a_group_runai_accepts(
+    monkeypatch, streamer_cls, lent, expected_kwargs
+):
+    streamer = streamer_cls()
+    monkeypatch.setattr(weight_utils, "SafetensorsStreamer", lambda: streamer)
+
+    tensors = dict(
+        runai_safetensors_weights_iterator(
+            ["unused"], False, True, distribution_group=lent
+        )
+    )
+
+    assert streamer.stream_kwargs == expected_kwargs
+    assert torch.equal(tensors["second"], torch.tensor([3.0, 3.0]))
+
+
 @pytest.mark.parametrize(
     ("tp_size", "expected_device"), [(1, "cuda:3"), (8, "cpu"), (None, "cpu")]
 )

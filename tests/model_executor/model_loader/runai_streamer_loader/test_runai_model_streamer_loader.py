@@ -136,9 +136,9 @@ def test_runai_mtp_real_checkpoint(vllm_runner, tmp_path, monkeypatch):
     opened = []
     real_stream = rsl.runai_safetensors_weights_iterator
 
-    def stream(paths, *args):
+    def stream(paths, *args, **kwargs):
         opened.append(list(paths))
-        yield from real_stream(paths, *args)
+        yield from real_stream(paths, *args, **kwargs)
 
     monkeypatch.setattr(rsl, "runai_safetensors_weights_iterator", stream)
     results = []
@@ -305,9 +305,9 @@ def test_runai_selects_shards_before_streaming(tmp_path, monkeypatch, selection)
     opened = []
     real_stream = rsl.runai_safetensors_weights_iterator
 
-    def stream(paths, *args):
+    def stream(paths, *args, **kwargs):
         opened.extend(paths)
-        yield from real_stream(paths, *args)
+        yield from real_stream(paths, *args, **kwargs)
 
     monkeypatch.setattr(rsl, "runai_safetensors_weights_iterator", stream)
     model = torch.nn.Module()
@@ -388,8 +388,10 @@ def _check_distributed_selection(rank, rendezvous, scenario):
                 return
 
             # Exercise real selection and Gloo; observe the distributed stream input.
-            def stream(paths, use_tqdm_on_load, is_distributed):
+            def stream(paths, use_tqdm_on_load, is_distributed, distribution_group):
                 assert is_distributed == (scenario != "pipeline_draft")
+                # No tensor-parallel group exists here to lend.
+                assert distribution_group is None
                 return iter((path, None) for path in paths)
 
             monkeypatch.setattr(rsl, "runai_safetensors_weights_iterator", stream)
@@ -433,6 +435,104 @@ def test_distributed_runai_preserves_every_ranks_required_shards(tmp_path, scena
     torch.multiprocessing.spawn(
         _check_distributed_selection,
         args=((tmp_path / "rendezvous").as_uri(), scenario),
+        nprocs=2,
+    )
+
+
+@pytest.mark.parametrize(
+    ("hostnames", "dist_global", "grouped"),
+    [
+        (["a", "a", "b", "b"], "1", [[0, 1, 2, 3]] * 4),
+        (["a", "a", "b", "b"], None, [[0, 1], [0, 1], [2, 3], [2, 3]]),
+        (["a", "a", "b", "b"], "0", [[0, 1], [0, 1], [2, 3], [2, 3]]),
+        (["a", "b", "a", "b"], None, [[0, 2], [1, 3], [0, 2], [1, 3]]),
+        (["a", "a"], None, [[0, 1], [0, 1]]),
+    ],
+)
+def test_runai_distribution_ranks_follow_runai_grouping(
+    monkeypatch, hostnames, dist_global, grouped
+):
+    """Every rank with RUNAI_STREAMER_DIST_GLOBAL=1, else the ranks on each host."""
+    if dist_global is None:
+        monkeypatch.delenv("RUNAI_STREAMER_DIST_GLOBAL", raising=False)
+    else:
+        monkeypatch.setenv("RUNAI_STREAMER_DIST_GLOBAL", dist_global)
+
+    assert rsl._runai_distribution_ranks(hostnames) == grouped
+
+
+LENDING_SCENARIOS = {
+    # name: (hostnames, RUNAI_STREAMER_DIST_GLOBAL, offers, lends)
+    "global": (["a", "b"], "1", [[0, 1], [0, 1]], True),
+    "one host": (["a", "a"], None, [[0, 1], [0, 1]], True),
+    # runai would group each host alone, so TP over both hosts is not its group.
+    "per host": (["a", "b"], None, [[0, 1], [0, 1]], False),
+    "first cannot lend": (["a", "a"], None, [None, [0, 1]], False),
+    "second cannot lend": (["a", "a"], None, [[0, 1], None], False),
+}
+
+
+def _check_lending_agreement(rank, rendezvous, folder, scenario):
+    hostnames, dist_global, offers, lends = LENDING_SCENARIOS[scenario]
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    lent = object()
+    received = []
+    try:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            if dist_global is None:
+                monkeypatch.delenv("RUNAI_STREAMER_DIST_GLOBAL", raising=False)
+            else:
+                monkeypatch.setenv("RUNAI_STREAMER_DIST_GLOBAL", dist_global)
+            monkeypatch.setattr(rsl.socket, "gethostname", lambda: hostnames[rank])
+            monkeypatch.setattr(
+                rsl, "list_safetensors", lambda path: [path + "/model.safetensors"]
+            )
+            monkeypatch.setattr(
+                rsl,
+                "get_world_group",
+                lambda: types.SimpleNamespace(
+                    world_size=2, cpu_group=torch.distributed.group.WORLD
+                ),
+                raising=False,
+            )
+            monkeypatch.setattr(rsl, "in_single_pp_stage", lambda: False)
+            monkeypatch.setattr(rsl, "tp_collective_ranks", lambda: offers[rank])
+            monkeypatch.setattr(rsl.LoadCollectives, "for_tp_group", lambda: lent)
+
+            def stream(paths, use_tqdm_on_load, is_distributed, distribution_group):
+                received.append(distribution_group)
+                return iter(())
+
+            monkeypatch.setattr(rsl, "runai_safetensors_weights_iterator", stream)
+            config = types.SimpleNamespace(
+                model=folder, model_weights="", revision=None
+            )
+            list(
+                _runai_loader({"distributed": True}).get_all_weights(
+                    config, torch.nn.Module()
+                )
+            )
+        assert received == [lent if lends else None]
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.parametrize("scenario", list(LENDING_SCENARIOS))
+def test_distributed_runai_lends_the_tp_communicator_on_every_rank_or_none(
+    tmp_path, scenario
+):
+    """Ranks lend only a communicator over exactly the ranks runai would group,
+    and only all together: a rank that lends while a peer's runai creates its
+    own group would hang."""
+    torch.multiprocessing.spawn(
+        _check_lending_agreement,
+        args=((tmp_path / "rendezvous").as_uri(), str(tmp_path), scenario),
         nprocs=2,
     )
 
@@ -509,7 +609,7 @@ def test_runai_remote_selection_uses_actual_weight_source(
     )
     opened = []
 
-    def stream(paths, *args):
+    def stream(paths, *args, **kwargs):
         opened.extend(paths)
         return iter(())
 
@@ -559,7 +659,9 @@ def test_runai_invalid_weight_map_keeps_original_files(monkeypatch, weight_map):
 
     monkeypatch.setattr(rsl, "runai_pull_files", pull_files)
     monkeypatch.setattr(
-        rsl, "runai_safetensors_weights_iterator", lambda paths, *args: iter(paths)
+        rsl,
+        "runai_safetensors_weights_iterator",
+        lambda paths, *args, **kwargs: iter(paths),
     )
     model = torch.nn.Module()
     model.is_unused_checkpoint_weight = lambda name: True
@@ -645,8 +747,8 @@ def test_runai_stale_index_keeps_actual_draft_weights(tmp_path, monkeypatch, sta
     )
     stream = rsl.runai_safetensors_weights_iterator
 
-    def stream_local(files, *args):
-        for name, tensor in stream([paths[path] for path in files], *args):
+    def stream_local(files, *args, **kwargs):
+        for name, tensor in stream([paths[path] for path in files], *args, **kwargs):
             yield name, tensor.clone()
 
     monkeypatch.setattr(rsl, "runai_safetensors_weights_iterator", stream_local)
