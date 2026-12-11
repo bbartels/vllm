@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import socket
+import time
+from datetime import timedelta
 
 import pytest
 import ray
@@ -9,12 +11,43 @@ import torch
 
 import vllm.envs as envs
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
-from vllm.distributed.utils import StatelessProcessGroup
+from vllm.distributed.utils import StatelessProcessGroup, wait_for_tcp_store
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.system_utils import update_environment_variables
 
 from ..utils import multi_gpu_test
+
+
+def test_wait_for_late_tcp_store(monkeypatch):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        connect = socket.create_connection
+
+        def connect_then_listen(address, timeout):
+            try:
+                return connect(address, timeout)
+            except ConnectionRefusedError:
+                listener.listen()
+                raise
+
+        monkeypatch.setattr(socket, "create_connection", connect_then_listen)
+        wait_for_tcp_store(*listener.getsockname(), timeout=timedelta(seconds=5))
+        listener.settimeout(1)
+        with listener.accept()[0] as probe:
+            assert probe.recv(1) == b""
+
+
+def test_wait_for_tcp_store_retries_only_until_deadline(monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "monotonic", lambda: sum(sleeps))
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        host, port = reserved.getsockname()
+        with pytest.raises(torch.distributed.DistNetworkError, match=f"{host}:{port}"):
+            wait_for_tcp_store(host, port, timedelta(milliseconds=550))
+    assert sleeps == pytest.approx([0.25, 0.25, 0.05])
 
 
 def test_stateless_many_to_one_messages_keep_each_senders_rounds():

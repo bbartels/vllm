@@ -265,6 +265,22 @@ def get_pp_indices(
     return (start_layer, end_layer)
 
 
+def wait_for_tcp_store(host: str, port: int, timeout: timedelta) -> None:
+    """Wait for the listener before entering TCPStore's exponential backoff."""
+    deadline = time.monotonic() + timeout.total_seconds()
+    last_error = None
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            with socket.create_connection((host, port), timeout=min(1.0, remaining)):
+                return
+        except OSError as error:
+            last_error = error
+            time.sleep(max(0.0, min(0.25, deadline - time.monotonic())))
+    raise torch.distributed.DistNetworkError(
+        f"Timed out after {timeout} waiting for TCPStore at {get_tcp_uri(host, port)}"
+    ) from last_error
+
+
 def create_tcp_store(
     host: str,
     port: int,
