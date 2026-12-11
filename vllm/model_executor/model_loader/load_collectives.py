@@ -34,7 +34,6 @@ import torch
 from torch.distributed import ReduceOp
 
 from vllm.distributed import get_tp_group, model_parallel_is_initialized
-from vllm.utils.torch_utils import current_stream
 
 if TYPE_CHECKING:
     from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
@@ -81,7 +80,7 @@ class _StreamCompletion:
         self._event = event
 
     def wait(self, timeout: object = None) -> bool:
-        current_stream().wait_event(self._event)
+        torch.cuda.current_stream(self._event.device).wait_event(self._event)
         return True
 
     def is_completed(self) -> bool:
@@ -136,7 +135,7 @@ class LoadCollectives:
     def _after_current_stream(self) -> torch.cuda.Stream:
         if self._stream is None:
             self._stream = torch.cuda.Stream(device=self._communicator.device)
-        self._stream.wait_stream(current_stream())
+        self._stream.wait_stream(torch.cuda.current_stream(self._communicator.device))
         return self._stream
 
     @staticmethod

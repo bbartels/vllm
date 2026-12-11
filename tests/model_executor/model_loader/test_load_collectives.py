@@ -6,6 +6,7 @@ import types
 
 import pytest
 import torch
+from torch.cuda import _gpu_trace
 from torch.distributed import ReduceOp
 
 from tests.utils import ensure_current_vllm_config, multi_gpu_test
@@ -146,20 +147,40 @@ def _lend_and_stream(rank, port):
         lender.all_reduce(agreed, op)
         assert agreed.tolist() == expected
 
-    # Senders alternate over two receive buffers, as a streaming loader does. A
-    # sender fills its buffer behind a slow kernel on the current stream, so a
-    # broadcast not ordered after that stream would send stale bytes; the check
-    # reads the buffer on the current stream right after wait().
+    # Trace the real CUDA event dependencies in this worker: a fast broadcast
+    # could otherwise yield the right bytes even if a stream wait were missing.
+    event_streams: dict[int, int] = {}
+    waited_for: dict[int, int] = {}
+
+    def track_wait(event: int, stream: int) -> None:
+        if event in event_streams:
+            waited_for[stream] = event_streams[event]
+
+    torch._C._activate_gpu_trace()
+    _gpu_trace.register_callback_for_event_record(event_streams.__setitem__)
+    _gpu_trace.register_callback_for_event_wait(track_wait)
+
+    original = torch.cuda.current_stream(device)
+    producer = torch.cuda.Stream(device=device)
+    consumer = torch.cuda.Stream(device=device)
     size = 32 << 20
     buffers = [torch.zeros(size, dtype=torch.uint8, device=device) for _ in range(2)]
+    producer.wait_stream(original)
     for turn in range(1, 17):
         src = turn % 2
         buffer = buffers[turn % 2]
+        torch.accelerator.set_stream(producer)
         if rank == src:
-            torch.cuda._sleep(50_000_000)
             buffer.fill_(turn)
-        lender.broadcast(buffer, src).wait()
+        waited_for.clear()
+        work = lender.broadcast(buffer, src)
+        torch.accelerator.set_stream(consumer)
+        work.wait()
+        assert consumer.cuda_stream in waited_for
+        collective_stream = waited_for[consumer.cuda_stream]
+        assert waited_for[collective_stream] == producer.cuda_stream
         assert torch.equal(buffer, torch.full_like(buffer, turn)), turn
+    torch.accelerator.set_stream(original)
 
     lender.barrier()
     # The communicator is lent, not given away: vLLM's own collectives still
