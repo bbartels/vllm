@@ -24,17 +24,28 @@ except ImportError:
     runai_list_safetensors = runai_model_streamer.placeholder_attr("list_safetensors")
 
 
-def list_safetensors(path: str = "") -> list[str]:
+def list_safetensors(path: str = "", *, recursive: bool = False) -> list[str]:
     """List full file names from object path and filter by allow pattern.
 
     Args:
         path: The object storage path to list from.
+        recursive: Include files below the given prefix.
 
     Returns:
         list[str]: List of full object storage paths allowed by the pattern
 
     """
-    return runai_list_safetensors(path)
+    if not recursive:
+        return runai_list_safetensors(path)
+
+    from runai_model_streamer import FileStreamer
+
+    return [
+        name
+        for name, _ in FileStreamer().list_files(
+            path.rstrip("/") + "/", is_recursive=True, allow_patterns=["*.safetensors"]
+        )
+    ]
 
 
 def is_runai_obj_uri(model_or_path: str) -> bool:

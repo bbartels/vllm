@@ -58,12 +58,24 @@ safetensors files containing only unused weights before streaming. It uses the
 same model-owned rule as the default loader, including MTP draft models with
 this hook; it does not assume a particular MTP tensor prefix.
 
-Object-storage checkpoints use `model.safetensors.index.json` and verify excluded
-shards against their safetensors headers before streaming. Mixed shards remain
-included. Missing or inconsistent metadata retains the original file list.
-Models without a selection rule keep all files. Distributed streaming with
-pipeline parallelism also retains the full file list. This optimization does
-not change `runai_streamer_sharded`.
+The loader follows `model.safetensors.index.json` into shard subdirectories.
+An unindexed `model.safetensors` or `consolidated[.NN].safetensors` is skipped
+only if the complete index and shard headers account for its tensor names,
+shapes and dtypes. Other unindexed files remain candidates. Object-storage
+checkpoints also verify the headers of shards excluded by a model's weight
+rule. Mixed shards remain included.
+
+Model-defined `allow_patterns_overrides` match safetensors paths relative to
+each weight source, including nested patterns such as `transformer/*.safetensors`.
+Models can also declare `secondary_weights` with their own repository or path,
+revision, subfolder, patterns and tensor-name prefix. For example, Decision 3.0
+loads its classifier from `readout.safetensors` under the `score.` prefix.
+These rules apply to local directories, Hugging Face snapshots, and object storage.
+
+With distributed streaming, ranks stream the ordered union of required shards.
+Ranks with different sources or checkpoint mounts read independently, as do
+pipeline stages loading a model on only one stage. This selection does not
+change `runai_streamer_sharded`.
 
 ## Tunable parameters
 

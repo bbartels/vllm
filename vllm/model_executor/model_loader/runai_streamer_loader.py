@@ -1,30 +1,36 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import fnmatch
-import json
+import glob
 import os
 import posixpath
 import tempfile
 from collections.abc import Callable, Generator
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlsplit
 
+import regex as re
 import torch
+from huggingface_hub.utils import filter_repo_objects
 from torch import nn
-from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
+from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME
 
 from vllm.config import ModelConfig
 from vllm.config.load import LoadConfig
 from vllm.distributed import get_world_group, in_single_pp_stage
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.model_executor.model_loader.utils import get_model_cls
 from vllm.model_executor.model_loader.weight_utils import (
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
     filter_safetensors_files_by_weight_name,
+    get_safetensors_weight_map,
     runai_safetensors_weights_iterator,
 )
-from vllm.transformers_utils.repo_utils import resolve_revision
+from vllm.transformers_utils.repo_utils import list_repo_files, resolve_revision
 from vllm.transformers_utils.runai_utils import (
     is_runai_obj_uri,
     list_safetensors,
@@ -34,7 +40,9 @@ from vllm.transformers_utils.runai_utils import (
 logger = init_logger(__name__)
 
 
-def _get_remote_checkpoint_keys(files: list[str]) -> list[list[str]]:
+def _get_checkpoint_headers(
+    files: list[str],
+) -> list[dict[str, tuple[str, tuple[int, ...]]]]:
     from runai_model_streamer import DistributedStreamer
     from runai_model_streamer.safetensors_streamer.safetensors_pytorch import (
         prepare_request,
@@ -42,67 +50,88 @@ def _get_remote_checkpoint_keys(files: list[str]) -> list[list[str]]:
 
     # RunAI's metadata reader uses header ranges and the streamer's backend.
     with DistributedStreamer() as streamer:
-        metadata = prepare_request(streamer, files, None)
-    return [[tensor.name for tensor in tensors] for _, tensors, _ in metadata]
+        # Optional header reads may run on just one rank (including under PP).
+        metadata = prepare_request(streamer, files, None, discover_ranks=False)
+    return [
+        {t.name: (t.dtype, tuple(t.shape)) for t in tensors}
+        for _, tensors, _ in metadata
+    ]
+
+
+def _read_index(
+    root: str,
+    hub_source: DefaultModelLoader.Source | None = None,
+    cache_dir: str | None = None,
+) -> dict[str, str]:
+    try:
+        if hub_source is not None:
+            index = download_safetensors_index_file_from_hf(
+                hub_source.model_or_path,
+                SAFE_WEIGHTS_INDEX_NAME,
+                cache_dir=cache_dir,
+                revision=hub_source.revision,
+                subfolder=hub_source.subfolder,
+            )
+            if index is None:
+                return {}
+            root = os.path.dirname(index)
+        if is_runai_obj_uri(root):
+            with tempfile.TemporaryDirectory() as directory:
+                # Backends may match the full object key, not its basename.
+                index_key = posixpath.join(
+                    urlsplit(root).path.strip("/"), SAFE_WEIGHTS_INDEX_NAME
+                )
+                runai_pull_files(
+                    root.rstrip("/") + "/",
+                    directory,
+                    allow_pattern=[index_key, SAFE_WEIGHTS_INDEX_NAME],
+                )
+                weight_map = get_safetensors_weight_map(
+                    directory, SAFE_WEIGHTS_INDEX_NAME
+                )
+        else:
+            weight_map = get_safetensors_weight_map(root, SAFE_WEIGHTS_INDEX_NAME)
+        if not weight_map:
+            return {}
+        if any(
+            not isinstance(name, str)
+            or not isinstance(shard, str)
+            or not shard.endswith(".safetensors")
+            or posixpath.isabs(shard)
+            or posixpath.normpath(shard) != shard
+            or shard.startswith("../")
+            for name, shard in weight_map.items()
+        ):
+            raise ValueError("Invalid checkpoint index entry")
+        return weight_map
+    except Exception as exc:
+        logger.warning("Cannot use RunAI checkpoint index for %s: %s", root, exc)
+        return {}
 
 
 def _filter_remote_weights(
     files: list[str],
     source: str,
+    weight_map: dict[str, str],
     is_unused_weight: Callable[[str], bool],
 ) -> list[str]:
-    try:
-        with tempfile.TemporaryDirectory() as directory:
-            # Backends may match the full object key, not its basename.
-            index_key = posixpath.join(
-                urlsplit(source).path.strip("/"), SAFE_WEIGHTS_INDEX_NAME
-            )
-            runai_pull_files(
-                source.rstrip("/") + "/",
-                directory,
-                allow_pattern=[index_key, SAFE_WEIGHTS_INDEX_NAME],
-            )
-            with open(os.path.join(directory, SAFE_WEIGHTS_INDEX_NAME)) as index:
-                weight_map = json.load(index)["weight_map"]
-        if not isinstance(weight_map, dict) or not weight_map:
-            raise ValueError("Empty or invalid weight map")
-        if any(
-            not isinstance(name, str)
-            or not isinstance(shard, str)
-            or not shard
-            or posixpath.isabs(shard)
-            or posixpath.normpath(shard) != shard
-            or shard in (".", "..")
-            or shard.startswith("../")
-            for name, shard in weight_map.items()
-        ):
-            raise ValueError("Invalid checkpoint index entry")
-    except Exception:
-        # Optional metadata must not make an otherwise loadable model fail.
-        # Model-rule and tensor-read errors remain outside this boundary.
-        logger.warning(
-            "Cannot use checkpoint index for RunAI shard selection; "
-            "keeping the original file list"
-        )
-        return files
-
     # Unindexed files cannot be excluded using this metadata.
     root = source.rstrip("/") + "/"
     indexed = {root + shard for shard in weight_map.values()}
     needed = {
         root + shard for name, shard in weight_map.items() if not is_unused_weight(name)
     }
-    if not needed.issubset(files):
+    if not indexed.issubset(files):
         logger.warning(
             "Checkpoint index references missing required RunAI shards; "
             "keeping the original file list"
         )
         return files
     kept = [path for path in files if path not in indexed or path in needed]
-    excluded = [path for path in files if path not in kept]
+    excluded = [path for path in files if path in indexed and path not in needed]
     if excluded and kept:
         try:
-            headers = _get_remote_checkpoint_keys(excluded)
+            headers = _get_checkpoint_headers(excluded)
             if len(headers) != len(excluded):
                 raise ValueError("Incomplete checkpoint headers")
         except Exception:
@@ -119,6 +148,111 @@ def _filter_remote_weights(
             )
             return files
     return kept or files
+
+
+def _filter_duplicates(
+    files: list[str], root: str, weight_map: dict[str, str]
+) -> list[str]:
+    indexed = {os.path.join(root, shard) for shard in weight_map.values()}
+    if not indexed or not indexed.issubset(files):
+        return files
+    # Only consider conventional alternate checkpoints. An unindexed file may
+    # instead hold extra weights (including one the model loads separately).
+    candidates = [
+        path
+        for path in files
+        if path not in indexed
+        and (
+            path == os.path.join(root, SAFE_WEIGHTS_NAME)
+            or re.fullmatch(
+                r"consolidated(?:\.\d+)?\.safetensors", os.path.relpath(path, root)
+            )
+        )
+    ]
+    if not candidates:
+        return files
+    paths = sorted(indexed) + candidates
+    try:
+        headers = dict(zip(paths, _get_checkpoint_headers(paths), strict=True))
+    except Exception as exc:
+        logger.warning("Cannot verify duplicate RunAI checkpoint headers: %s", exc)
+        return files
+    # The index alone does not prove a second, readable copy exists.
+    confirmed = {
+        name: metadata
+        for path in indexed
+        for name, metadata in headers[path].items()
+        if weight_map.get(name) == os.path.relpath(path, root)
+    }
+    if confirmed.keys() != weight_map.keys():
+        return files
+    duplicates = {
+        p for p in candidates if headers[p] and headers[p].items() <= confirmed.items()
+    }
+    return [p for p in files if p not in duplicates]
+
+
+@dataclass
+class _SourceFiles:
+    prefix: str
+    files: list[str]
+    selected: list[str]
+
+
+def _matches_glob(parts: list[str], pattern: list[str]) -> bool:
+    """Match a source-relative glob; only a whole `**` component crosses `/`."""
+    for i, part in enumerate(pattern):
+        if part == "**":
+            for end in range(i, len(parts) + 1):
+                if _matches_glob(parts[end:], pattern[i + 1 :]):
+                    return True
+                if end < len(parts) and parts[end].startswith("."):
+                    break
+            return False
+        if i >= len(parts) or (parts[i].startswith(".") and not part.startswith(".")):
+            return False
+        if not fnmatch.fnmatchcase(parts[i], part):
+            return False
+    return len(parts) == len(pattern)
+
+
+def _matching_files(
+    paths: list[str], prefix: str, patterns: list[str], indexed: set[str]
+) -> list[str]:
+    globs = [pattern.split("/") for pattern in patterns]
+    files = []
+    for path in paths:
+        if path.startswith(prefix) and path.endswith(".safetensors"):
+            name = path[len(prefix) :]
+            if name in indexed or any(_matches_glob(name.split("/"), p) for p in globs):
+                files.append(path)
+    return files
+
+
+def _list_objects(
+    root: str, patterns: list[str] | None, indexed: set[str]
+) -> list[str]:
+    prefix = root.rstrip("/") + "/"
+    if patterns is not None:
+        listed = (
+            list_safetensors(root, recursive=True)
+            if any("/" in p or p == "**" for p in patterns)
+            else list_safetensors(root)
+        )
+        return _matching_files(listed, prefix, patterns, set())
+
+    files = list_safetensors(root)
+    # Probe only the other directories actually named by the index.
+    missing = {prefix + p for p in indexed} - set(files)
+    dirs = {posixpath.dirname(p) for p in missing if "/" in p[len(prefix) :]}
+    for directory in sorted(dirs):
+        try:
+            nested = list_safetensors(directory)
+        except Exception as exc:
+            logger.warning("Cannot list indexed directory %s: %s", directory, exc)
+            continue
+        files.extend(p for p in nested if p in missing)
+    return files
 
 
 class RunaiModelStreamerLoader(BaseModelLoader):
@@ -180,135 +314,204 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                 os.environ["RUNAI_STREAMER_S3_ENDPOINT"] = aws_endpoint_url
 
     def _prepare_weights(
-        self,
-        model_name_or_path: str,
-        revision: str | None,
-        allow_patterns_overrides: list[str] | None = None,
-    ) -> list[str]:
-        """Prepare weights for the model.
-
-        If the model is not local, it will be downloaded."""
-        if allow_patterns_overrides is not None:
-            nested = [p for p in allow_patterns_overrides if "/" in p]
-            if nested:
-                # list_safetensors does not recurse, so these could never match.
-                raise ValueError(
-                    "The RunAI streamer loader reads only the top level of a "
-                    f"model folder; allow_patterns_overrides {nested} name a "
-                    "subdirectory"
-                )
-        is_object_storage_path = is_runai_obj_uri(model_name_or_path)
-        is_local = os.path.isdir(model_name_or_path)
-        safetensors_pattern = "*.safetensors"
-        index_file = SAFE_WEIGHTS_INDEX_NAME
-
-        if not is_local and not is_object_storage_path:
-            # `model_weights` can point to another repo than the one `revision` was
-            # resolved for, which does not pin this one.
-            revision = resolve_revision(model_name_or_path, revision)
-
-        hf_folder = (
-            model_name_or_path
-            if (is_local or is_object_storage_path)
-            else download_weights_from_hf(
-                model_name_or_path,
-                self.load_config.download_dir,
-                allow_patterns_overrides or [safetensors_pattern],
-                revision,
-                ignore_patterns=self.load_config.ignore_patterns,
+        self, source: DefaultModelLoader.Source, claimed: set[str] | None = None
+    ) -> _SourceFiles:
+        model = source.model_or_path
+        remote = is_runai_obj_uri(model)
+        hub = not remote and not os.path.isdir(model)
+        folder = source.subfolder or ""
+        patterns = source.allow_patterns_overrides
+        for path in [folder, *(patterns or [])]:
+            if posixpath.isabs(path) or ".." in path.split("/"):
+                raise ValueError(f"Expected a source-relative checkpoint path: {path}")
+        root = os.path.join(model, folder) if folder else model
+        if hub:
+            source = replace(source, revision=resolve_revision(model, source.revision))
+        weight_map = {}
+        if patterns is None or (remote and source.is_unused_weight is not None):
+            weight_map = _read_index(
+                root, source if hub else None, self.load_config.download_dir
             )
+        indexed = set(weight_map.values()) if patterns is None else set()
+        globs = (
+            ["*.safetensors"]
+            if patterns is None
+            else [posixpath.normpath(p) for p in patterns]
         )
-        hf_weights_files = list_safetensors(path=hf_folder)
-        if allow_patterns_overrides is not None:
-            hf_weights_files = [
-                path
-                for path in hf_weights_files
-                if any(
-                    fnmatch.fnmatch(posixpath.basename(path), pattern)
-                    for pattern in allow_patterns_overrides
+        if hub and globs:
+            # Hub globs can cross '/' and a warm snapshot may already contain
+            # other files. Use the same source-relative rules for fetch and load.
+            prefix = folder.rstrip("/") + "/" if folder else ""
+            requested = [prefix + p for p in [*globs, *sorted(indexed)]]
+            try:
+                listing = list_repo_files(
+                    model, revision=source.revision, repo_type="model"
                 )
+            except Exception:
+                listing = []
+            if listing:
+                requested = [
+                    glob.escape(name)
+                    for name in _matching_files(listing, prefix, globs, indexed)
+                ]
+            if requested:
+                snapshot = download_weights_from_hf(
+                    model,
+                    self.load_config.download_dir,
+                    requested,
+                    source.revision,
+                    ignore_patterns=self.load_config.ignore_patterns,
+                    all_patterns=True,
+                )
+                root = os.path.join(snapshot, folder) if folder else snapshot
+                if patterns is None and not weight_map:
+                    weight_map = _read_index(root)
+                    indexed = set(weight_map.values())
+
+        if remote:
+            files = _list_objects(root, None if patterns is None else globs, indexed)
+        else:
+            files = [
+                os.path.join(root, name)
+                for pattern in globs
+                for name in glob.iglob(pattern, root_dir=root, recursive=True)
+                if name.endswith(".safetensors")
+                and os.path.isfile(os.path.join(root, name))
             ]
-            if not hf_weights_files:
-                raise RuntimeError(
-                    f"No safetensors file in `{model_name_or_path}` matches the "
-                    f"model's allow_patterns_overrides {allow_patterns_overrides}"
-                )
-
-        if not is_local and not is_object_storage_path:
-            download_safetensors_index_file_from_hf(
-                model_name_or_path,
-                index_file,
-                cache_dir=self.load_config.download_dir,
-                revision=revision,
+            files.extend(
+                os.path.join(root, shard)
+                for shard in sorted(indexed)
+                if os.path.isfile(os.path.join(root, shard))
             )
-
-        if not hf_weights_files:
+            if hub and self.load_config.ignore_patterns:
+                # Cached files may predate this download's ignore patterns.
+                files = list(
+                    filter_repo_objects(
+                        files,
+                        ignore_patterns=self.load_config.ignore_patterns,
+                        key=lambda p: os.path.join(folder, os.path.relpath(p, root)),
+                    )
+                )
+        files = list(dict.fromkeys(files))
+        if not files:
             raise RuntimeError(
-                f"Cannot find any safetensors model weights with `{model_name_or_path}`"
+                f"No safetensors file in `{root}` matches allow_patterns_overrides "
+                f"{patterns}"
+                if patterns is not None
+                else f"Cannot find any safetensors model weights with `{root}`"
             )
-
-        return hf_weights_files
-
-    def _get_weights_iterator(
-        self,
-        model_or_path: str,
-        revision: str | None,
-        is_unused_weight: Callable[[str], bool] | None = None,
-        allow_patterns_overrides: list[str] | None = None,
-    ) -> Generator[tuple[str, torch.Tensor], None, None]:
-        """Get an iterator for the model weights based on the load format."""
-        hf_weights_files = self._prepare_weights(
-            model_or_path, revision, allow_patterns_overrides
+        if claimed and patterns is None:
+            files = [
+                p
+                for p in files
+                if p not in claimed or os.path.relpath(p, root) in indexed
+            ]
+        selected = (
+            _filter_duplicates(files, root, weight_map) if patterns is None else files
         )
-        selected_files = hf_weights_files
-        # Other pipeline stages do not load a model built as a single stage, so
-        # collectives that include their ranks would hang.
-        is_distributed = self._is_distributed and not in_single_pp_stage()
-        if is_unused_weight is not None:
-            if is_runai_obj_uri(model_or_path):
-                selected_files = _filter_remote_weights(
-                    hf_weights_files, model_or_path, is_unused_weight
+        if source.is_unused_weight is not None:
+            if remote:
+                selected = _filter_remote_weights(
+                    selected, root, weight_map, source.is_unused_weight
                 )
             else:
-                selected_files = filter_safetensors_files_by_weight_name(
-                    hf_weights_files, is_unused_weight
+                selected = filter_safetensors_files_by_weight_name(
+                    selected, source.is_unused_weight
                 )
-        if is_distributed and torch.distributed.is_initialized():
-            # RunAI broadcasts across node-local or WORLD groups, not just TP.
-            # A rank that cannot filter safely keeps the group on the full list.
-            group = get_world_group()
-            selections: list[Any] = [None] * group.world_size
-            torch.distributed.all_gather_object(
-                selections, (hf_weights_files, selected_files), group=group.cpu_group
-            )
-            if all(files == hf_weights_files for files, _ in selections):
-                needed = {path for _, selected in selections for path in selected}
-                selected_files = [path for path in hf_weights_files if path in needed]
-            else:
-                # Do not substitute another node's local checkpoint paths.
-                selected_files = hf_weights_files
-        return runai_safetensors_weights_iterator(
-            selected_files, self.load_config.use_tqdm_on_load, is_distributed
-        )
+        return _SourceFiles(source.prefix, files, selected)
 
     def download_model(self, model_config: ModelConfig) -> None:
         """Download model if necessary."""
-        self._prepare_weights(model_config.model, model_config.revision)
+        self._prepare_weights(
+            DefaultModelLoader.Source(
+                model_config.model_weights or model_config.model,
+                model_config.revision,
+                allow_patterns_overrides=getattr(
+                    get_model_cls(model_config), "allow_patterns_overrides", None
+                ),
+            )
+        )
+
+    def _prepare_sources(
+        self, model_config: ModelConfig, model: nn.Module
+    ) -> list[_SourceFiles]:
+        primary, *secondary = DefaultModelLoader.get_sources(model_config, model)
+
+        def resolve_source(source: DefaultModelLoader.Source):
+            if (
+                model_config.model_weights
+                and source.model_or_path == model_config.model
+            ):
+                return replace(source, model_or_path=model_config.model_weights)
+            return source
+
+        extra = [self._prepare_weights(resolve_source(s)) for s in secondary]
+        # An explicitly claimed sidecar does not also belong to the implicit
+        # primary wildcard, unless the primary index actually references it.
+        claimed = {
+            path
+            for s, entry in zip(secondary, extra)
+            if s.allow_patterns_overrides is not None or s.subfolder
+            for path in entry.files
+        }
+        return [self._prepare_weights(resolve_source(primary), claimed), *extra]
 
     def get_all_weights(
         self,
         model_config: ModelConfig,
         model: nn.Module,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
-        model_weights = model_config.model
-        if model_weights_override := model_config.model_weights:
-            model_weights = model_weights_override
-        yield from self._get_weights_iterator(
-            model_weights,
-            model_config.revision,
-            getattr(model, "is_unused_checkpoint_weight", None),
-            getattr(model, "allow_patterns_overrides", None),
+        # A single-stage draft may be loaded on just the last pipeline stage.
+        distributed = (
+            self._is_distributed
+            and not in_single_pp_stage()
+            and torch.distributed.is_initialized()
         )
+        if distributed:
+            group = get_world_group()
+            # Gather once before *any* stream, even on a local planning error.
+            # Source counts, filters and checkpoint mounts may differ by rank.
+            error = None
+            try:
+                plan = self._prepare_sources(model_config, model)
+            except Exception as exc:
+                plan, error = [], f"{type(exc).__name__}: {exc}"
+            selections: list[Any] = [None] * group.world_size
+            torch.distributed.all_gather_object(
+                selections, (plan, error), group=group.cpu_group
+            )
+            for rank, (_, error) in enumerate(selections):
+                if error:
+                    raise RuntimeError(
+                        f"RunAI checkpoint selection failed on rank {rank}: {error}"
+                    )
+            plans = [p for p, _ in selections]
+
+            def layout(entries: list[_SourceFiles]):
+                return [(s.prefix, set(s.files)) for s in entries]
+
+            local_layout = layout(plan)
+            if all(layout(p) == local_layout for p in plans):
+                for source, peers in zip(plan, zip(*plans)):
+                    needed = {path for peer in peers for path in peer.selected}
+                    source.selected = [
+                        path for path in peers[0].files if path in needed
+                    ]
+            else:
+                logger.warning(
+                    "RunAI sources differ across ranks; streaming each rank's "
+                    "checkpoint independently"
+                )
+                distributed = False
+        else:
+            plan = self._prepare_sources(model_config, model)
+
+        for source in plan:
+            if source.selected:
+                for name, tensor in runai_safetensors_weights_iterator(
+                    source.selected, self.load_config.use_tqdm_on_load, distributed
+                ):
+                    yield source.prefix + name, tensor
 
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         """Load weights into a model."""

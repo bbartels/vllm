@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import types
 from datetime import timedelta
 from pathlib import Path
@@ -10,13 +11,18 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from huggingface_hub.utils import filter_repo_objects
 from safetensors.torch import load_file, save_file
+from transformers import GPT2Config
 
 from tests.utils import create_new_process_for_each_test
 from vllm import SamplingParams
+from vllm.config import ModelConfig
 from vllm.config.load import LoadConfig
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader import runai_streamer_loader as rsl
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.transformers_utils.repo_utils import hf_api
 from vllm.utils.mem_constants import GiB_bytes
 
 load_format = "runai_streamer"
@@ -84,6 +90,26 @@ def test_runai_model_loader_download_files(vllm_runner):
     with vllm_runner(test_model, load_format=load_format) as llm:
         deserialized_outputs = llm.generate(prompts, sampling_params)
         assert deserialized_outputs
+
+
+def test_runai_loads_d3_decision_readout(vllm_runner):
+    """The 255 code logits depend on the separate, prefixed readout weights."""
+    logits = []
+    for fmt in ("safetensors", "runai_streamer"):
+        with vllm_runner(
+            "vllm-sr/d3-edge",
+            revision="bee5e872f75b9c5d1405767bf244a6948b95c0af",
+            runner="pooling",
+            load_format=fmt,
+            dtype="bfloat16",
+            max_model_len=512,
+            max_num_seqs=2,
+            enforce_eager=True,
+            limit_mm_per_prompt={"image": 0, "video": 0},
+        ) as runner:
+            logits.append(torch.tensor(runner.classify(["The order arrived damaged."])))
+    assert logits[0].shape == (1, 255)
+    torch.testing.assert_close(logits[1], logits[0], atol=1e-3, rtol=1e-3)
 
 
 # In-process MTP compilation must not retain GPU resources in the pytest worker.
@@ -185,25 +211,10 @@ def test_runai_model_loader_download_files_gcs(
         assert deserialized_outputs
 
 
-def test_runai_passes_revision_by_name():
-    # revision must reach download_safetensors_index_file_from_hf as the
-    # ``revision`` keyword, not the positional ``subfolder`` slot.
-    fake_self = types.SimpleNamespace(
-        load_config=types.SimpleNamespace(download_dir="/cache", ignore_patterns=[])
-    )
-    with (
-        patch.object(rsl, "is_runai_obj_uri", return_value=False),
-        patch.object(rsl, "download_weights_from_hf", return_value="/folder"),
-        patch.object(
-            rsl, "list_safetensors", return_value=["/folder/model.safetensors"]
-        ),
-        patch.object(rsl, "download_safetensors_index_file_from_hf") as mock_idx,
-    ):
-        rsl.RunaiModelStreamerLoader._prepare_weights(fake_self, "org/model", "myrev")
-
-    mock_idx.assert_called_once()
-    assert mock_idx.call_args.kwargs.get("revision") == "myrev"
-    assert "myrev" not in mock_idx.call_args.args
+@pytest.fixture
+def model_config(tmp_path):
+    GPT2Config(n_layer=1, n_head=2, n_embd=8).save_pretrained(tmp_path)
+    return ModelConfig(model=str(tmp_path), dtype="float32", skip_tokenizer_init=True)
 
 
 def _runai_loader(extra):
@@ -249,42 +260,23 @@ def test_runai_invalid_extra_config_leaves_environ_untouched():
         assert "RUNAI_STREAMER_CONCURRENCY" not in os.environ
 
 
-@pytest.mark.parametrize(
-    "model_config,expected_source",
-    [
-        # Object storage: model_weights holds the URI, model the pulled config dir.
-        (
-            types.SimpleNamespace(
-                model="/tmp/pulled-config-files",
-                model_weights="s3://bucket/weights",
-                revision="myrev",
-            ),
-            "s3://bucket/weights",
-        ),
-        # HF repo or local path: model_weights is empty, model is the source.
-        (
-            types.SimpleNamespace(
-                model="org/model", model_weights="", revision="myrev"
-            ),
-            "org/model",
-        ),
-    ],
-    ids=["object_storage", "hf_repo"],
-)
-def test_runai_get_all_weights_resolves_source(model_config, expected_source):
-    fake_self = types.SimpleNamespace(
-        _get_weights_iterator=lambda path, revision, *selection: iter(
-            [(f"{path}@{revision}", None)]
+def test_runai_sidecar_in_same_checkpoint_has_one_owner(tmp_path, model_config):
+    model = torch.nn.Module()
+    model.secondary_weights = [
+        DefaultModelLoader.Source(
+            model_config.model,
+            None,
+            prefix="head.",
+            allow_patterns_overrides=["readout.safetensors"],
         )
-    )
-
-    weights = list(
-        rsl.RunaiModelStreamerLoader.get_all_weights(
-            fake_self, model_config, model=None
-        )
-    )
-
-    assert weights == [(f"{expected_source}@myrev", None)]
+    ]
+    checkpoint = tmp_path / "weights"
+    checkpoint.mkdir()
+    model_config.model_weights = str(checkpoint)
+    save_file({"backbone": torch.tensor([1])}, checkpoint / "model.safetensors")
+    save_file({"weight": torch.tensor([2])}, checkpoint / "readout.safetensors")
+    weights = _runai_loader({}).get_all_weights(model_config, model)
+    assert [(n, t.item()) for n, t in weights] == [("backbone", 1), ("head.weight", 2)]
 
 
 @pytest.mark.parametrize("selection", ["draft", "unadapted", "reject_all"])
@@ -300,7 +292,6 @@ def test_runai_selects_shards_before_streaming(tmp_path, monkeypatch, selection)
         path = str(tmp_path / f"part-{i}.safetensors")
         save_file(tensors, path)
         files.append(path)
-    monkeypatch.setattr(rsl, "list_safetensors", lambda path: files)
 
     opened = []
     real_stream = rsl.runai_safetensors_weights_iterator
@@ -319,7 +310,7 @@ def test_runai_selects_shards_before_streaming(tmp_path, monkeypatch, selection)
     loaded = dict(_runai_loader({}).get_all_weights(config, model))
 
     expected = files[1:] if selection == "draft" else files
-    assert opened == expected
+    assert sorted(opened) == expected
     assert set(loaded) == {
         name
         for tensors in (contents[1:] if selection == "draft" else contents)
@@ -361,51 +352,152 @@ def test_runai_refuses_allow_patterns_that_match_no_file(tmp_path):
         list(_runai_loader({}).get_all_weights(config, model))
 
 
-def test_runai_downloads_the_files_the_model_names_from_the_hub():
-    # The Hub download swaps a bare *.safetensors for the index's files, which
-    # leaves out an unindexed file such as Inkling 2's mtp.safetensors.
-    fake_self = types.SimpleNamespace(
-        load_config=types.SimpleNamespace(download_dir="/cache", ignore_patterns=[])
-    )
-    with (
-        patch.object(rsl, "resolve_revision", return_value="rev"),
-        patch.object(rsl, "download_weights_from_hf", return_value="/f") as download,
-        patch.object(
-            rsl,
-            "list_safetensors",
-            return_value=["/f/model-00001-of-00001.safetensors", "/f/mtp.safetensors"],
-        ),
-        patch.object(rsl, "download_safetensors_index_file_from_hf"),
-    ):
-        files = rsl.RunaiModelStreamerLoader._prepare_weights(
-            fake_self, "org/model", None, ["mtp.safetensors"]
+@pytest.mark.parametrize(
+    "storage", ["local", "cold_hub", "warm_hub", "indexed_hub", "object"]
+)
+def test_runai_nested_source_patterns(tmp_path, model_config, monkeypatch, storage):
+    repo = tmp_path / "repo"
+    snapshot = tmp_path / "snapshot"
+    files = {
+        "tower/transformer/part.safetensors": "q",
+        "tower/vision_encoder/part.safetensors": "v",
+        "tower/mtp.safetensors": "draft",
+        "tower/ignored/part.safetensors": "wrong",
+        "tower/transformer/deeper/part.safetensors": "wrong_depth",
+        "transformer/part.safetensors": "wrong_root",
+    }
+    for i, (name, key) in enumerate(files.items()):
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        save_file({key: torch.tensor([i])}, repo / name)
+    source = str(repo)
+    patterns = ["[tv]*er/*.safetensors", "**/mtp.safetensors"]
+    if storage.endswith("hub"):
+        source = f"org/{storage}"
+        api = hf_api()
+        if storage == "warm_hub":
+            shutil.copytree(repo, snapshot)
+        if storage == "indexed_hub":
+            patterns = None
+
+            def fetch_index(repo_id, filename, *, revision, subfolder, **kwargs):
+                assert (repo_id, revision, subfolder) == (source, "pinned", "tower")
+                index = repo / subfolder / filename
+                index.write_text(
+                    json.dumps(
+                        {
+                            "weight_map": {
+                                "q": "transformer/part.safetensors",
+                                "v": "vision_encoder/part.safetensors",
+                            }
+                        }
+                    )
+                )
+                return str(index)
+
+            monkeypatch.setattr(api, "hf_hub_download", fetch_index)
+
+        def resolve(repo_id, *, revision, **kwargs):
+            assert (repo_id, revision) == (source, "branch")
+            return "pinned"
+
+        def list_files(repo_id, *, revision, repo_type, token):
+            assert (repo_id, revision, repo_type) == (source, "pinned", "model")
+            return list(files)
+
+        def download(repo_id, *, allow_patterns, revision, **kwargs):
+            assert (repo_id, revision) == (source, "pinned")
+            fetched = list(filter_repo_objects(files, allow_patterns=allow_patterns))
+            assert {files[f] for f in fetched} == {"q", "v", "draft"}
+            for name in fetched:
+                (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(repo / name, snapshot / name)
+            return str(snapshot)
+
+        monkeypatch.setattr(api, "resolve_revision", resolve)
+        monkeypatch.setattr(api, "list_repo_files", list_files)
+        monkeypatch.setattr(api, "snapshot_download", download)
+    elif storage == "object":
+        from runai_model_streamer import FileStreamer
+
+        source = "s3://bucket/model"
+        monkeypatch.setattr(
+            FileStreamer,
+            "list_files",
+            lambda fs, prefix, **kw: [
+                (f"{source}/{f}", 8)
+                for f in files
+                if f"{source}/{f}".startswith(prefix)
+            ],
         )
+        stream = rsl.runai_safetensors_weights_iterator
 
-    assert download.call_args.args[2] == ["mtp.safetensors"]
-    assert files == ["/f/mtp.safetensors"]
+        def from_object(paths, *args):
+            return stream([p.replace(source, str(repo), 1) for p in paths], *args)
 
-
-def test_runai_refuses_allow_patterns_that_name_a_subdirectory(tmp_path):
-    save_file({"w": torch.tensor([1.0])}, str(tmp_path / "model.safetensors"))
+        monkeypatch.setattr(rsl, "runai_safetensors_weights_iterator", from_object)
+    (tmp_path / "primary").mkdir()
+    save_file({"main": torch.tensor([4])}, tmp_path / "primary" / "model.safetensors")
     model = torch.nn.Module()
-    model.allow_patterns_overrides = ["transformer/*.safetensors"]
-    config = types.SimpleNamespace(model=str(tmp_path), model_weights="", revision=None)
+    model.allow_patterns_overrides = ["primary/*.safetensors"]
+    model.secondary_weights = [
+        DefaultModelLoader.Source(
+            source,
+            "branch",
+            subfolder="tower",
+            prefix="encoder.",
+            allow_patterns_overrides=patterns,
+        )
+    ]
+    loaded = _runai_loader({}).get_all_weights(model_config, model)
+    assert sorted((n, t.item()) for n, t in loaded) == [
+        ("encoder.draft", 2),
+        ("encoder.q", 0),
+        ("encoder.v", 1),
+        ("main", 4),
+    ]
 
-    with pytest.raises(ValueError, match="top level"):
-        list(_runai_loader({}).get_all_weights(config, model))
+
+@pytest.mark.parametrize("index_kind", ["valid", "missing_shard", "stale", "shape"])
+def test_runai_verifies_alternate_and_keeps_unindexed_weights(
+    tmp_path, model_config, index_kind
+):
+    nested = "tensors/part.safetensors"
+    (tmp_path / "tensors").mkdir()
+    save_file({"a": torch.tensor([1]), "b": torch.tensor([3])}, tmp_path / nested)
+    save_file({"extra": torch.tensor([2])}, tmp_path / "extra.safetensors")
+    duplicate = torch.tensor([1, 1]) if index_kind == "shape" else torch.tensor([1])
+    save_file({"a": duplicate}, tmp_path / "model.safetensors")
+    index = {"a": nested, "b": nested}
+    if index_kind == "missing_shard":
+        index["c"] = "missing.safetensors"
+    elif index_kind == "stale":
+        index["c"] = nested
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": index})
+    )
+    loaded = _runai_loader({}).get_all_weights(model_config, torch.nn.Module())
+    weights = sorted((name, tensor.tolist()) for name, tensor in loaded)
+    expected = [("a", [1]), ("b", [3]), ("extra", [2])]
+    if index_kind != "valid":
+        expected.append(("a", duplicate.tolist()))
+    assert weights == sorted(expected)
 
 
-def _check_distributed_selection(rank, rendezvous, scenario):
+def _check_distributed_selection(rank, directory, scenario):
     torch.distributed.init_process_group(
         "gloo",
-        init_method=rendezvous,
+        init_method=(directory / "rendezvous").as_uri(),
         rank=rank,
         world_size=2,
         timeout=timedelta(seconds=30),
     )
     root = "s3://bucket/weights"
     if scenario == "different_roots":
-        root += str(rank)
+        mount = directory / str(rank)
+        mount.mkdir()
+        for name in ("main.safetensors", "draft.safetensors"):
+            (mount / name).hardlink_to(directory / name)
+        root = str(mount)
     files = [root + "/main.safetensors", root + "/draft.safetensors"]
 
     def pull_files(source, destination, **kwargs):
@@ -424,17 +516,16 @@ def _check_distributed_selection(rank, rendezvous, scenario):
 
     try:
         with pytest.MonkeyPatch.context() as monkeypatch:
-            monkeypatch.setattr(rsl, "list_safetensors", lambda path: files)
+            listing = files[::-1] if rank and scenario == "different_order" else files
+            monkeypatch.setattr(rsl, "list_safetensors", lambda path: listing)
             monkeypatch.setattr(rsl, "runai_pull_files", pull_files)
+            read_headers = rsl._get_checkpoint_headers
             monkeypatch.setattr(
                 rsl,
-                "_get_remote_checkpoint_keys",
-                lambda paths: [
-                    ["main.weight"]
-                    if path.endswith("main.safetensors")
-                    else ["draft.weight"]
-                    for path in paths
-                ],
+                "_get_checkpoint_headers",
+                lambda paths: read_headers(
+                    [str(directory / Path(p).name) for p in paths]
+                ),
             )
             monkeypatch.setattr(
                 rsl,
@@ -455,12 +546,15 @@ def _check_distributed_selection(rank, rendezvous, scenario):
 
             # Exercise real selection and Gloo; observe the distributed stream input.
             def stream(paths, use_tqdm_on_load, is_distributed):
-                assert is_distributed == (scenario != "pipeline_draft")
+                assert is_distributed == (
+                    scenario
+                    not in ("different_roots", "different_sources", "pipeline_draft")
+                )
                 return iter((path, None) for path in paths)
 
             monkeypatch.setattr(rsl, "runai_safetensors_weights_iterator", stream)
             model = torch.nn.Module()
-            if not (scenario == "missing_hook" and rank == 1):
+            if not (scenario in ("missing_hook", "different_order") and rank == 1):
                 needed = (
                     "main." if scenario == "different_roles" and rank == 1 else "draft."
                 )
@@ -468,14 +562,40 @@ def _check_distributed_selection(rank, rendezvous, scenario):
                     not name.startswith(needed)
                 )
             config = types.SimpleNamespace(model=root, model_weights="", revision=None)
+            if rank == 1 and scenario in ("different_sources", "selection_error"):
+                pattern = (
+                    "main.safetensors"
+                    if scenario == "different_sources"
+                    else "absent.safetensors"
+                )
+                model.secondary_weights = [
+                    DefaultModelLoader.Source(
+                        root, None, prefix="head.", allow_patterns_overrides=[pattern]
+                    )
+                ]
+            if scenario == "selection_error":
+                with pytest.raises(RuntimeError, match="rank 1:.*absent.safetensors"):
+                    list(
+                        _runai_loader({"distributed": True}).get_all_weights(
+                            config, model
+                        )
+                    )
+                return
             selected = [
                 path
                 for path, _ in _runai_loader({"distributed": True}).get_all_weights(
                     config, model
                 )
             ]
-            selects = scenario in ("healthy", "pipeline_draft")
+            selects = scenario in (
+                "healthy",
+                "pipeline_draft",
+                "different_roots",
+                "different_sources",
+            )
             expected = files[1:] if selects else files
+            if rank == 1 and scenario == "different_sources":
+                expected = [*expected, "head." + files[0]]
             assert selected == expected
             if scenario == "pipeline_draft":
                 torch.distributed.barrier()
@@ -491,14 +611,19 @@ def _check_distributed_selection(rank, rendezvous, scenario):
         "different_roles",
         "missing_hook",
         "different_roots",
+        "different_sources",
+        "different_order",
+        "selection_error",
         "pipeline_draft",
     ],
 )
 def test_distributed_runai_preserves_every_ranks_required_shards(tmp_path, scenario):
     """All ranks must stream the same union even if one cannot filter safely."""
+    for name in ("main", "draft"):
+        save_file({f"{name}.weight": torch.ones(1)}, tmp_path / f"{name}.safetensors")
     torch.multiprocessing.spawn(
         _check_distributed_selection,
-        args=((tmp_path / "rendezvous").as_uri(), scenario),
+        args=(tmp_path, scenario),
         nprocs=2,
     )
 
@@ -527,7 +652,13 @@ def test_runai_remote_selection_uses_actual_weight_source(
         root + "/mixed.safetensors",
         root + "/extra.safetensors",
     ]
-    monkeypatch.setattr(rsl, "list_safetensors", lambda path: files)
+
+    def list_weights(path):
+        if index_kind == "valid":
+            return [p for p in files if p.rsplit("/", 1)[0] == path]
+        return files
+
+    monkeypatch.setattr(rsl, "list_safetensors", list_weights)
     pulled = []
 
     def pull_files(source, destination, allow_pattern, ignore_pattern=None):
@@ -570,9 +701,7 @@ def test_runai_remote_selection_uses_actual_weight_source(
             for _ in paths
         ]
 
-    monkeypatch.setattr(
-        rsl, "_get_remote_checkpoint_keys", checkpoint_keys, raising=False
-    )
+    monkeypatch.setattr(rsl, "_get_checkpoint_headers", checkpoint_keys)
     opened = []
 
     def stream(paths, *args):
@@ -591,23 +720,19 @@ def test_runai_remote_selection_uses_actual_weight_source(
     )
     list(_runai_loader({}).get_all_weights(config, model))
 
-    assert opened == (files[1:] if index_kind == "valid" else files)
+    assert sorted(opened) == sorted(files[1:] if index_kind == "valid" else files)
     assert headers_checked == (
         files[:1] if index_kind in ("valid", "stale", "header_unavailable") else []
     )
-    assert pulled == (
-        []
-        if index_kind == "unadapted"
-        else [
-            (
-                root,
-                [
-                    "weights/model.safetensors.index.json",
-                    "model.safetensors.index.json",
-                ],
-            )
-        ]
-    )
+    assert pulled == [
+        (
+            root,
+            [
+                "weights/model.safetensors.index.json",
+                "model.safetensors.index.json",
+            ],
+        )
+    ]
 
 
 @pytest.mark.parametrize(
@@ -625,14 +750,16 @@ def test_runai_invalid_weight_map_keeps_original_files(monkeypatch, weight_map):
 
     monkeypatch.setattr(rsl, "runai_pull_files", pull_files)
     monkeypatch.setattr(
-        rsl, "runai_safetensors_weights_iterator", lambda paths, *args: iter(paths)
+        rsl,
+        "runai_safetensors_weights_iterator",
+        lambda paths, *args: ((p, None) for p in paths),
     )
     model = torch.nn.Module()
     model.is_unused_checkpoint_weight = lambda name: True
     config = types.SimpleNamespace(
         model="s3://bucket/model", model_weights="", revision=None
     )
-    assert list(_runai_loader({}).get_all_weights(config, model)) == files
+    assert [p for p, _ in _runai_loader({}).get_all_weights(config, model)] == files
 
 
 def test_runai_model_rule_error_is_not_hidden_by_metadata_fallback(monkeypatch):
@@ -669,7 +796,7 @@ def test_runai_header_reader_uses_actual_tensor_names(tmp_path):
         path,
         metadata={"format": "pt"},
     )
-    (names,) = rsl._get_remote_checkpoint_keys([str(path)])
+    (names,) = rsl._get_checkpoint_headers([str(path)])
     assert set(names) == {"main.weight", "draft.unindexed_weight"}
 
 
@@ -703,10 +830,10 @@ def test_runai_stale_index_keeps_actual_draft_weights(tmp_path, monkeypatch, sta
         )
 
     monkeypatch.setattr(rsl, "runai_pull_files", pull_files)
-    read_headers = rsl._get_remote_checkpoint_keys
+    read_headers = rsl._get_checkpoint_headers
     monkeypatch.setattr(
         rsl,
-        "_get_remote_checkpoint_keys",
+        "_get_checkpoint_headers",
         lambda files: read_headers([paths[path] for path in files]),
     )
     stream = rsl.runai_safetensors_weights_iterator
