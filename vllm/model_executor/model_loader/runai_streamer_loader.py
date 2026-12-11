@@ -327,6 +327,10 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         root = os.path.join(model, folder) if folder else model
         if hub:
             source = replace(source, revision=resolve_revision(model, source.revision))
+        elif not remote:
+            # The same relative path or symlink can name a different mount on
+            # each rank. Keep Hub shard-to-blob symlinks inside the source intact.
+            root = os.path.realpath(root)
         weight_map = {}
         if patterns is None or (remote and source.is_unused_weight is not None):
             weight_map = _read_index(
@@ -363,7 +367,7 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                     ignore_patterns=self.load_config.ignore_patterns,
                     all_patterns=True,
                 )
-                root = os.path.join(snapshot, folder) if folder else snapshot
+                root = os.path.realpath(os.path.join(snapshot, folder))
                 if patterns is None and not weight_map:
                     weight_map = _read_index(root)
                     indexed = set(weight_map.values())

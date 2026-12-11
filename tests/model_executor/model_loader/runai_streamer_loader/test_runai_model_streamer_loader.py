@@ -562,6 +562,9 @@ def _check_distributed_selection(rank, directory, scenario):
                     not name.startswith(needed)
                 )
             config = types.SimpleNamespace(model=root, model_weights="", revision=None)
+            if scenario == "different_roots":
+                monkeypatch.chdir(root)
+                config.model = "."
             if rank == 1 and scenario in ("different_sources", "selection_error"):
                 pattern = (
                     "main.safetensors"
