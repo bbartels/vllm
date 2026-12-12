@@ -35,6 +35,7 @@ def test_wait_for_late_tcp_store(monkeypatch):
         wait_for_tcp_store(*listener.getsockname(), timeout=timedelta(seconds=5))
         listener.settimeout(1)
         with listener.accept()[0] as probe:
+            probe.settimeout(1)
             assert probe.recv(1) == b""
 
 

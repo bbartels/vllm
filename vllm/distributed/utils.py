@@ -273,9 +273,12 @@ def wait_for_tcp_store(host: str, port: int, timeout: timedelta) -> None:
         try:
             with socket.create_connection((host, port), timeout=min(1.0, remaining)):
                 return
-        except OSError as error:
+        except (ConnectionRefusedError, ConnectionResetError, TimeoutError) as error:
             last_error = error
             time.sleep(max(0.0, min(0.25, deadline - time.monotonic())))
+        except OSError:
+            # Leave other errors to c10d's normal connection handling.
+            return
     raise torch.distributed.DistNetworkError(
         f"Timed out after {timeout} waiting for TCPStore at {get_tcp_uri(host, port)}"
     ) from last_error

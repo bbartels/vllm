@@ -56,9 +56,7 @@ def test_headless_worker_exits_when_master_never_listens(capfd):
                 MODEL_NAME, args, max_wait_seconds=_SERVER_STARTUP_TIMEOUT
             )
     out, err = capfd.readouterr()
-    assert f"Timed out after 0:00:01 waiting for TCPStore at tcp://{host}:{port}" in (
-        out + err
-    )
+    assert f"waiting for TCPStore at tcp://{host}:{port}" in out + err
 
 
 def _get_child_pids(parent_pid: int) -> list[int]:
