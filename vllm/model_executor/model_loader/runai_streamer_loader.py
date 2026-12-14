@@ -6,6 +6,7 @@ import posixpath
 import socket
 import tempfile
 from collections.abc import Callable, Generator
+from contextlib import closing
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
@@ -275,8 +276,12 @@ class RunaiModelStreamerLoader(BaseModelLoader):
             # A rank that cannot filter safely keeps the group on the full list.
             group = get_world_group()
             plans: list[Any] = [None] * group.world_size
+            # PyNccl has no collective timeout. Respect an explicit bound on any rank.
             lendable_ranks = tp_collective_ranks()
-            if lendable_ranks is not None and not runai_supports_distribution_group():
+            if lendable_ranks is not None and (
+                os.getenv("RUNAI_STREAMER_DIST_TIMEOUT")
+                or not runai_supports_distribution_group()
+            ):
                 lendable_ranks = None
             torch.distributed.all_gather_object(
                 plans,
@@ -327,4 +332,6 @@ class RunaiModelStreamerLoader(BaseModelLoader):
 
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         """Load weights into a model."""
-        model.load_weights(self.get_all_weights(model_config, model))
+        # End the loan here even when a model stops consuming the iterator early.
+        with closing(self.get_all_weights(model_config, model)) as weights:
+            model.load_weights(weights)

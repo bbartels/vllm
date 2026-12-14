@@ -10,7 +10,7 @@ from torch.cuda import _gpu_trace
 from torch.distributed import ReduceOp
 
 from tests.utils import ensure_current_vllm_config, multi_gpu_test
-from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.distributed import get_tp_group, tensor_model_parallel_all_reduce
 from vllm.distributed.parallel_state import (
     ensure_model_parallel_initialized,
     init_distributed_environment,
@@ -27,10 +27,10 @@ from vllm.utils.network_utils import get_open_port
 def _group(world_size=8, pynccl="usable", ranks=None, rank_in_group=0):
     communicator = {
         "usable": types.SimpleNamespace(
-            pynccl_comm=types.SimpleNamespace(disabled=False)
+            pynccl_comm=types.SimpleNamespace(can_lend=True)
         ),
         "disabled": types.SimpleNamespace(
-            pynccl_comm=types.SimpleNamespace(disabled=True)
+            pynccl_comm=types.SimpleNamespace(can_lend=False)
         ),
         "missing": types.SimpleNamespace(pynccl_comm=None),
         "other platform": types.SimpleNamespace(),
@@ -187,6 +187,13 @@ def _lend_and_stream(rank, port):
     # run on it afterwards.
     total = tensor_model_parallel_all_reduce(torch.ones(1024, device=device))
     assert torch.equal(total, torch.full_like(total, 2))
+
+    # A stream-specific binding can select a different NCCL communicator on
+    # different workers when the loader obtains its stream from CUDA's pool.
+    pynccl = getattr(get_tp_group().device_communicator, "pynccl_comm", None)
+    assert pynccl is not None
+    pynccl.bind_stream(producer)
+    assert tp_collective_ranks() is None
 
 
 @multi_gpu_test(num_gpus=2)

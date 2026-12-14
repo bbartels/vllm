@@ -78,6 +78,19 @@ vllm serve /home/meta-llama/Llama-3.2-3B-Instruct \
     --model-loader-extra-config '{"distributed":true}'
 ```
 
+With a compatible streamer, vLLM can reuse its active tensor-parallel PyNccl
+communicator for successive loads, including the target model and its MTP draft.
+vLLM lends PyNccl directly rather than its PyTorch device group. The first use
+of that PyTorch group could allocate a second persistent communicator and
+reduce the memory available for the KV cache.
+
+Every worker must have a usable communicator with exactly the ranks Run:ai would
+select, in the same order. By default those are the workers on each host; with
+`RUNAI_STREAMER_DIST_GLOBAL=1` they are all workers. If any worker cannot lend,
+Run:ai manages the groups for the entire job. This preserves how many copies of
+the checkpoint are read. PyNccl has no collective timeout. Set
+`RUNAI_STREAMER_DIST_TIMEOUT` in seconds to use Run:ai's own timed groups.
+
 You can tune `concurrency` that controls the level of concurrency and number of OS threads reading tensors from the file to the CPU buffer.
 For reading from S3, it will be the number of client instances the host is opening to the S3 server.
 

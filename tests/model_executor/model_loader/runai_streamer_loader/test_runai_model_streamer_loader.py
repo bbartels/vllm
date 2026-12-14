@@ -287,6 +287,27 @@ def test_runai_get_all_weights_resolves_source(model_config, expected_source):
     assert weights == [(f"{expected_source}@myrev", None)]
 
 
+def test_runai_ends_stream_when_model_retains_unfinished_iterator(tmp_path):
+    """A model that stops reading cannot hold the stream open past load_weights."""
+    from transformers import GPT2Config
+
+    from vllm.config import ModelConfig
+
+    GPT2Config(architectures=["GPT2LMHeadModel"]).save_pretrained(tmp_path)
+    save_file({"a": torch.ones(2), "b": torch.zeros(2)}, tmp_path / "model.safetensors")
+    config = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
+
+    class EarlyConsumer(torch.nn.Module):
+        def load_weights(self, weights):
+            self.retained = weights
+            self.first = next(weights)
+
+    model = EarlyConsumer()
+    _runai_loader({}).load_weights(model, config)
+    assert model.first[0] in {"a", "b"}
+    assert next(model.retained, None) is None
+
+
 @pytest.mark.parametrize("selection", ["draft", "unadapted", "reject_all"])
 def test_runai_selects_shards_before_streaming(tmp_path, monkeypatch, selection):
     """Unused shards must not reach RunAI; mixed shards retain their tensors."""
@@ -470,6 +491,7 @@ LENDING_SCENARIOS = {
     "first cannot lend": (["a", "a"], None, [None, [0, 1]], False),
     "second cannot lend": (["a", "a"], None, [[0, 1], None], False),
     "second has old RunAI": (["a", "a"], None, [[0, 1], [0, 1]], False),
+    "one rank requests timeout": (["a", "a"], None, [[0, 1], [0, 1]], False),
 }
 
 
@@ -486,6 +508,9 @@ def _check_lending_agreement(rank, rendezvous, folder, scenario):
     received = []
     try:
         with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.delenv("RUNAI_STREAMER_DIST_TIMEOUT", raising=False)
+            if scenario == "one rank requests timeout" and rank == 1:
+                monkeypatch.setenv("RUNAI_STREAMER_DIST_TIMEOUT", "30")
             if dist_global is None:
                 monkeypatch.delenv("RUNAI_STREAMER_DIST_GLOBAL", raising=False)
             else:

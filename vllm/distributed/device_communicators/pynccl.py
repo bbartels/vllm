@@ -139,7 +139,6 @@ class PyNcclCommunicator:
 
         self.available = True
         self.disabled = False
-        self._suspended = False
 
         self.nccl_version = self.nccl.ncclGetRawVersion()
         if self.rank == 0:
@@ -175,6 +174,7 @@ class PyNcclCommunicator:
         # now `device` is a `torch.device` object
         assert isinstance(device, torch.device)
         self.device = device
+        self._suspended = False
         # nccl communicator and stream will use this device
         # Streams with their own communicator; the others use self.comm.
         self._stream_comms: dict[int, PyNcclCommunicator] = {}
@@ -287,6 +287,11 @@ class PyNcclCommunicator:
                 f"communicator device {self.device}"
             )
         return stream.native_handle
+
+    @property
+    def can_lend(self) -> bool:
+        """A pooled stream must resolve to the same live communicator on every rank."""
+        return not self.disabled and not self._suspended and not self._stream_comms
 
     def bind_stream(self, stream: torch.Stream) -> None:
         """Give the collectives issued on `stream` their own communicator, so

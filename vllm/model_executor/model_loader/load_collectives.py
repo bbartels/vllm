@@ -2,13 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Lend vLLM's tensor-parallel communicator to a weight-loading library.
 
-A library that distributes checkpoint reads across ranks exchanges the data with
-collectives over the ranks it groups. One that creates an NCCL communicator for each
-load pays NCCL's setup and first collective again for every load: the target model
-and the draft each pay seconds across nodes. vLLM already holds a connected,
-warmed-up PyNccl communicator over the tensor-parallel ranks. When those are exactly
-the ranks the library would group, `LoadCollectives` lends it, so lending changes who
-owns the communicator, never which ranks exchange data.
+The TP PyNccl communicator is initialized before loading. Lending the torch
+device group instead could initialize a second, persistent NCCL communicator
+during loading and reduce the memory available for the KV cache.
 
 What the library may do with it:
 - issue collectives only from the thread consuming the load, between the start and
@@ -68,7 +64,7 @@ def every_rank_can_lend(
 
 def _usable_pynccl(group: "GroupCoordinator") -> "PyNcclCommunicator | None":
     communicator = getattr(group.device_communicator, "pynccl_comm", None)
-    if communicator is None or communicator.disabled:
+    if communicator is None or not communicator.can_lend:
         return None
     return communicator
 
